@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kellybrated for Polymarket
 // @namespace    https://github.com/DanielBerd/kellybrated
-// @version      1.1.3
+// @version      1.2.0
 // @description  Shows the Kelly-optimal bet size in a small panel on Polymarket binary market pages.
 // @author       Daniel & Claude
 // @match        https://polymarket.com/*
@@ -71,39 +71,51 @@
   }
 
   // ---------- market lookup from the URL ----------
-  // Polymarket URLs: /event/<event-slug> (single market), /event/<event-slug>/<market-slug>,
-  // or /market/<slug>. Whether a slug names a real binary market is decided by the API.
-  function slugCandidates(pathname) {
-    const parts = pathname.split(/[?#]/)[0].split("/").filter(Boolean);
-    if (parts[0] === "market" && parts.length === 2) return { market: [parts[1]] };
-    if (parts[0] === "event" && parts.length === 3) return { market: [parts[2], parts[1]], event: parts[1] };
-    if (parts[0] === "event" && parts.length === 2) return { market: [parts[1]], event: parts[1] };
-    return null;
+  // Polymarket links: /event/<event>, /event/<event>/<option>, or /market/<slug>.
+  // A multi-outcome event ("Next Prime Minister of Sweden") is a group of
+  // independent binary Yes/No markets, one per option — so the event's own
+  // market list is the source of truth for which options exist.
+  function parseLink(text) {
+    const parts = text.split(/[?#]/)[0].split("/").filter(Boolean);
+    const i = parts.indexOf("event");
+    if (i !== -1) return { event: parts[i + 1] || null, market: parts[i + 2] || null };
+    const k = parts.indexOf("market");
+    if (k !== -1) return { event: null, market: parts[k + 1] || null };
+    return { event: null, market: null };
   }
   function isBinary(m) {
     const outcomes = arr(m.outcomes).map((o) => String(o).toLowerCase());
     return outcomes.includes("yes") && outcomes.includes("no");
   }
-  async function findMarket(pathname) {
-    const cand = slugCandidates(pathname);
-    if (!cand) return null;
-    for (const slug of cand.market) {
+  const yesPrice = (m) => arr(m.outcomePrices).map(parseFloat)[arr(m.outcomes).map((o) => String(o).toLowerCase()).indexOf("yes")];
+  async function marketBySlug(slug) {
+    try {
+      const found = await j(`${GAMMA}/markets?slug=${encodeURIComponent(slug)}`);
+      const m = Array.isArray(found) ? found[0] : found;
+      return m && isBinary(m) ? m : null;
+    } catch (e) { return null; }
+  }
+  // Markets embedded in an event may omit trading fields; fetch the full record if so.
+  async function complete(m) {
+    if (m.clobTokenIds && m.conditionId) return m;
+    return (await marketBySlug(m.slug)) || m;
+  }
+  // -> { market, options }: `market` is the option the link names (or the
+  // event's only option); `options` lists every open option of the event.
+  async function resolveLink(path) {
+    const { event, market: slug } = parseLink(path);
+    let options = [];
+    if (event) {
       try {
-        const found = await j(`${GAMMA}/markets?slug=${encodeURIComponent(slug)}`);
-        const m = Array.isArray(found) ? found[0] : found;
-        if (m && isBinary(m)) return m;
-      } catch (e) { /* try the next candidate */ }
-    }
-    if (cand.event) {
-      // single-market events: resolve via the event's market list
-      try {
-        const events = await j(`${GAMMA}/events?slug=${encodeURIComponent(cand.event)}`);
+        const events = await j(`${GAMMA}/events?slug=${encodeURIComponent(event)}`);
         const e = Array.isArray(events) ? events[0] : events;
-        const open = ((e && e.markets) || []).filter((m) => isBinary(m) && !m.closed);
-        if (open.length === 1) return open[0];
-      } catch (e) { /* not an event */ }
+        options = ((e && e.markets) || []).filter((m) => isBinary(m) && !m.closed);
+      } catch (e) { /* not an event; try the market lookup below */ }
+      const hit = slug ? options.find((m) => m.slug === slug) : options.length === 1 ? options[0] : null;
+      if (hit) return { market: await complete(hit), options };
     }
-    return null;
+    const direct = slug ? await marketBySlug(slug) : null;
+    return { market: direct, options };
   }
 
   // ---------- theming (follow Polymarket's theme live) ----------
@@ -211,6 +223,8 @@
         <span id="kelly-toggle">–</span>
       </div>
       <div id="kelly-body" style="padding:8px 10px;">
+        <label for="kelly-option" id="kelly-option-label" style="display:none;">Option
+          <select id="kelly-option" class="kelly-input" style="${inpCss}"></select></label>
         <label for="kelly-wallet" style="display:block;">Wallet address
           <span title="The wallet address shown on your Polymarket profile page — used to look up your position in this market." style="cursor:help;">ⓘ</span></label>
         <input id="kelly-wallet" type="text" class="kelly-input" placeholder="0x…" spellcheck="false" style="${inpCss}">
@@ -283,7 +297,37 @@
   }
 
   // ---------- data + compute ----------
-  const state = { market: null, eYes: 0, eNo: 0, fetchedFor: "", books: { YES: null, NO: null } };
+  const state = { market: null, options: [], eYes: 0, eNo: 0, fetchedFor: "", books: { YES: null, NO: null } };
+
+  // Switch the panel to one option (binary market). The estimate is per option,
+  // so the slider restarts at that option's price.
+  async function selectMarket(m) {
+    state.market = await complete(m);
+    state.fetchedFor = ""; state.books = { YES: null, NO: null };
+    probPct = null;
+    const pick = $("kelly-option");
+    if (pick) pick.value = state.market.slug;
+    const pm = yesPrice(state.market);
+    if (isFinite(pm)) setProb(100 * pm);
+    refresh(true);
+  }
+  function fillOptions(options) {
+    const pick = $("kelly-option"), label = $("kelly-option-label");
+    if (!pick || options.length < 2) return;
+    pick.innerHTML = '<option value="" disabled selected>Pick an option…</option>';
+    for (const m of options) {
+      const o = document.createElement("option");
+      o.value = m.slug;
+      const pm = yesPrice(m);
+      o.textContent = (m.groupItemTitle || m.question) + (isFinite(pm) ? ` — ${pct(pm)}` : "");
+      pick.appendChild(o);
+    }
+    label.style.display = "block";
+    pick.addEventListener("change", () => {
+      const m = state.options.find((x) => x.slug === pick.value);
+      if (m) selectMarket(m);
+    });
+  }
 
   async function loadPosition(wallet) {
     state.eYes = 0; state.eNo = 0;
@@ -378,17 +422,15 @@
     if (path === currentPath) return;
     currentPath = path;
     removePanel();
-    state.market = null; state.fetchedFor = ""; state.books = { YES: null, NO: null };
-    const m = await findMarket(path);
+    state.market = null; state.options = []; state.fetchedFor = ""; state.books = { YES: null, NO: null };
+    const { market: m, options } = await resolveLink(path);
     if (path !== currentPath) return; // navigated away while fetching
-    if (!m || m.closed) return;
-    state.market = m;
-    probPct = null;
+    if (!(m && !m.closed) && options.length < 2) return; // nothing binary to size here
+    state.options = options;
     buildPanel();
-    const outcomes = arr(m.outcomes).map((o) => String(o).toLowerCase());
-    const pm = arr(m.outcomePrices).map(parseFloat)[outcomes.indexOf("yes")];
-    if (isFinite(pm)) setProb(100 * pm); // start the slider at the market's probability
-    refresh(true);
+    fillOptions(options);
+    if (m && !m.closed) await selectMarket(m);
+    else $("kelly-out").textContent = `This event has ${options.length} options — pick one above.`;
   }
 
   onNavigate();
