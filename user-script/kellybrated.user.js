@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kellybrated
 // @namespace    https://github.com/DanielBerd/kellybrated
-// @version      1.5.0
+// @version      1.6.0
 // @description  Shows the Kelly-optimal bet size in a small panel on Manifold binary market pages.
 // @author       Daniel & Claude
 // @match        https://manifold.markets/*
@@ -231,6 +231,37 @@
   }
 
   // ---------- data + compute ----------
+  // Markets often resolve well before their close date. The days figure in the
+  // annualized line is click-to-edit: type when you expect resolution (blank
+  // restores the close date). Only the annualized return uses it.
+  let daysOverride = null;
+  function appendAnnualized(out, payoutRatio, closeDays, recompute) {
+    const days = daysOverride != null ? daysOverride : closeDays;
+    if (!(days > 0)) return;
+    const ann = Math.pow(payoutRatio, 365.25 / days) - 1;
+    const annText = ann > 100 ? ">10,000%" : (100 * ann).toLocaleString("en-US", { maximumFractionDigits: 1 }) + "%";
+    const span = document.createElement("span");
+    span.textContent = days < 1 ? "<1 day" : Math.round(days) + " days";
+    span.title = "Click to set when you expect this to resolve (clear it to use the close date)";
+    span.style.cssText = "cursor:pointer;font-weight:bold;text-decoration:underline dotted;";
+    span.addEventListener("click", () => {
+      const inp = document.createElement("input");
+      inp.type = "number"; inp.min = "0"; inp.step = "any"; inp.className = "kelly-input";
+      inp.style.cssText = "width:5em;font:inherit;padding:0 4px;border:1px solid;border-radius:4px;";
+      inp.value = String(+days.toFixed(1));
+      span.replaceWith(inp); applyTheme();
+      inp.focus(); inp.select();
+      inp.addEventListener("keydown", (e) => { if (e.key === "Enter") inp.blur(); });
+      inp.addEventListener("blur", () => {
+        const v = parseFloat(inp.value);
+        daysOverride = v > 0 ? v : null;
+        recompute();
+      }, { once: true });
+    });
+    out.append(`\nAnnualized return: ${annText} (`, span,
+      daysOverride != null ? " to resolution, your estimate)" : " until close)");
+  }
+
   const state = { market: null, user: null, loans: 0, invested: 0, eYes: 0, eNo: 0, fetchedFor: "" };
 
   async function loadUserData() {
@@ -298,6 +329,7 @@
       }
       const { shares, newProb } = betInfo(m, M, side);
       const pWin = side === "YES" ? pYes : 1 - pYes;
+      let annual = null;  // [payout/cost ratio, days to close] once there's a bet
       const lines = [
         headLine,
         `Recommended bet: M${r(M)} on ${side}`,
@@ -305,15 +337,9 @@
         `New market probability: ${pct(newProb)}`,
         `Expected profit: M${r(pWin * shares - M)}`,
       ];
-      // Annualized return to the market's close, compounding this bet's return.
-      // Markets can resolve earlier than closeTime, so it's a lower bound.
-      const daysLeft = m.closeTime ? (m.closeTime - Date.now()) / 86400000 : null;
-      if (daysLeft != null && daysLeft > 0) {
-        const ann = Math.pow((pWin * shares) / M, 365.25 / daysLeft) - 1;
-        const annText = ann > 100 ? ">10,000%" : (100 * ann).toLocaleString("en-US", { maximumFractionDigits: 1 }) + "%";
-        lines.push(`Annualized return: ${annText} (${daysLeft < 1 ? "<1 day" : Math.round(daysLeft) + " days"} until close)`);
-      }
+      annual = [(pWin * shares) / M, m.closeTime ? (m.closeTime - Date.now()) / 86400000 : null];
       out.textContent = lines.join("\n");
+      if (annual) appendAnnualized(out, annual[0], annual[1], () => refresh(false));
     } catch (e) {
       out.textContent = "Error: " + e.message;
     }
@@ -333,6 +359,7 @@
     if (slug !== currentSlug) return; // navigated away while fetching
     if (m.outcomeType !== "BINARY" || m.mechanism !== "cpmm-1" || m.isResolved) return;
     state.market = m;
+    daysOverride = null;  // a resolution estimate belongs to one market
     detectAttempts = 0;
     probPct = null;
     buildPanel();

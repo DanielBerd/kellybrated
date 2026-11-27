@@ -167,7 +167,7 @@
         <div class="info-name"><a id="market-title" target="_blank" rel="noopener"></a></div>
         <div class="info-row"><span>Market probability:</span><span class="val" id="market-prob">—</span></div>
         <div class="info-row"><span>Your position:</span><span class="val" id="market-position">—</span></div>
-        <div class="info-row"><span>Est. time to resolution:</span><span class="val" id="market-time">—</span></div>
+        <div class="info-row"><span>Est. time to resolution:</span><span class="val" id="market-time" title="Click to set when you expect this to resolve (clear it to use the close date)" style="cursor:pointer; text-decoration:underline dotted;">—</span></div>
       </div>
     </div>
     <div class="field-note hidden" id="market-note"></div>
@@ -233,6 +233,7 @@
     market: null,     // manifold market object (binary cpmm-1)
     position: { yes: 0, no: 0 },
     rec: null,        // { amount, outcome }
+    daysOverride: null, // user's expected days to resolution, if they set one
   };
 
   // ---------- formatting ----------
@@ -345,10 +346,12 @@
     const amount = Math.round(x);
 
     const pWin = outcome === "YES" ? pYes : 1 - pYes;
-    // Horizon to the market's close. No floor: a near-close market genuinely
-    // annualizes to an enormous figure, and fmtPctPerYear caps the display
-    // rather than the input (matching mini.html and the userscript).
-    const msLeft = market.closeTime ? market.closeTime - Date.now() : null;
+    // Horizon: when the user expects resolution if they set it (click the
+    // "Est. time to resolution" value), else the market's close. No floor: a
+    // near-close market genuinely annualizes to an enormous figure, and
+    // fmtPctPerYear caps the display rather than the input.
+    const msLeft = state.daysOverride != null ? state.daysOverride * 86400000
+      : market.closeTime ? market.closeTime - Date.now() : null;
     const tYears = msLeft !== null && msLeft > 0 ? msLeft / (365.25 * 86400000) : null;
 
     if (amount < 1) return { error: "No bet recommended at these odds." };
@@ -478,7 +481,8 @@
       if (src) { img.src = src; img.style.visibility = "visible"; }
       else { img.removeAttribute("src"); img.style.visibility = "hidden"; }
       const msLeft = m.closeTime ? m.closeTime - Date.now() : null;
-      $("market-time").textContent = msLeft === null ? "—" : (msLeft > 0 ? humanizeDuration(msLeft) : "closed");
+      state.daysOverride = null;  // a resolution estimate belongs to one market
+      renderMarketTime();
       $("market-card").classList.remove("hidden");
       input.classList.add("ok");
       setNote("market-note", msLeft !== null && msLeft <= 0 ? "This market is closed to trading." : "", msLeft !== null && msLeft <= 0);
@@ -524,6 +528,39 @@
   }
 
   // ---------- rendering ----------
+  function renderMarketTime() {
+    const m = state.market;
+    if (!m) return;
+    if (state.daysOverride != null) {
+      $("market-time").textContent = humanizeDuration(state.daysOverride * 86400000) + " (your estimate)";
+      return;
+    }
+    const msLeft = m.closeTime ? m.closeTime - Date.now() : null;
+    $("market-time").textContent = msLeft === null ? "—" : (msLeft > 0 ? humanizeDuration(msLeft) : "closed");
+  }
+  // Markets often resolve well before their close date: clicking the time to
+  // resolution lets you type when you expect it. Only the annualized figures use it.
+  function editMarketTime() {
+    const el = $("market-time"), m = state.market;
+    if (!m || el.querySelector("input")) return;
+    const msLeft = m.closeTime ? m.closeTime - Date.now() : null;
+    const cur = state.daysOverride != null ? state.daysOverride : msLeft > 0 ? msLeft / 86400000 : null;
+    const inp = document.createElement("input");
+    inp.type = "number"; inp.min = "0"; inp.step = "any";
+    inp.style.cssText = "width:5em; font:inherit; padding:0 4px;";
+    inp.value = cur === null ? "" : String(Math.round(cur));
+    el.textContent = "";
+    el.append(inp, " days");
+    inp.focus(); inp.select();
+    inp.addEventListener("keydown", (e) => { if (e.key === "Enter") inp.blur(); });
+    inp.addEventListener("blur", () => {
+      const v = parseFloat(inp.value);
+      state.daysOverride = v > 0 ? v : null;
+      renderMarketTime();
+      refresh();
+    }, { once: true });
+  }
+
   function renderRecommendation() {
     const results = $("results");
     setNote("calc-note", "");
@@ -658,6 +695,7 @@
   $("market-input").addEventListener("input", debounce(loadMarket, 500));
   $("username-clear").addEventListener("click", () => { $("username-input").value = ""; loadUser(); });
   $("market-clear").addEventListener("click", () => { $("market-input").value = ""; loadMarket(); });
+  $("market-time").addEventListener("click", editMarketTime);
   $("prob-input").addEventListener("input", debounce(refresh, 300));
   $("deferral-input").addEventListener("input", debounce(refresh, 300));
   $("cash-only").addEventListener("change", refresh);

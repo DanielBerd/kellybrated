@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kellybrated for Polymarket
 // @namespace    https://github.com/DanielBerd/kellybrated
-// @version      1.2.0
+// @version      1.3.0
 // @description  Shows the Kelly-optimal bet size in a small panel on Polymarket binary market pages.
 // @author       Daniel & Claude
 // @match        https://polymarket.com/*
@@ -297,11 +297,43 @@
   }
 
   // ---------- data + compute ----------
+  // Markets often resolve well before their close date. The days figure in the
+  // annualized line is click-to-edit: type when you expect resolution (blank
+  // restores the close date). Only the annualized return uses it.
+  let daysOverride = null;
+  function appendAnnualized(out, payoutRatio, closeDays, recompute) {
+    const days = daysOverride != null ? daysOverride : closeDays;
+    if (!(days > 0)) return;
+    const ann = Math.pow(payoutRatio, 365.25 / days) - 1;
+    const annText = ann > 100 ? ">10,000%" : (100 * ann).toLocaleString("en-US", { maximumFractionDigits: 1 }) + "%";
+    const span = document.createElement("span");
+    span.textContent = days < 1 ? "<1 day" : Math.round(days) + " days";
+    span.title = "Click to set when you expect this to resolve (clear it to use the close date)";
+    span.style.cssText = "cursor:pointer;font-weight:bold;text-decoration:underline dotted;";
+    span.addEventListener("click", () => {
+      const inp = document.createElement("input");
+      inp.type = "number"; inp.min = "0"; inp.step = "any"; inp.className = "kelly-input";
+      inp.style.cssText = "width:5em;font:inherit;padding:0 4px;border:1px solid;border-radius:4px;";
+      inp.value = String(+days.toFixed(1));
+      span.replaceWith(inp); applyTheme();
+      inp.focus(); inp.select();
+      inp.addEventListener("keydown", (e) => { if (e.key === "Enter") inp.blur(); });
+      inp.addEventListener("blur", () => {
+        const v = parseFloat(inp.value);
+        daysOverride = v > 0 ? v : null;
+        recompute();
+      }, { once: true });
+    });
+    out.append(`\nAnnualized return: ${annText} (`, span,
+      daysOverride != null ? " to resolution, your estimate)" : " until close)");
+  }
+
   const state = { market: null, options: [], eYes: 0, eNo: 0, fetchedFor: "", books: { YES: null, NO: null } };
 
   // Switch the panel to one option (binary market). The estimate is per option,
   // so the slider restarts at that option's price.
   async function selectMarket(m) {
+    daysOverride = null;  // a resolution estimate belongs to one option
     state.market = await complete(m);
     state.fetchedFor = ""; state.books = { YES: null, NO: null };
     probPct = null;
@@ -386,6 +418,7 @@
       };
       const M = maximize(J, 0, Math.min(B, notional) * (1 - 1e-9));
 
+      let annual = null;  // [payout/cost ratio, days to close] once there's a bet
       const lines = [`Bankroll ${usd(B)}, Kelly-adjusted estimate ${pct(pYes)}`];
       if (eYes || eNo) lines.push(`Your position: ${(eYes - eNo).toFixed(2)} net ${eYes > eNo ? "YES" : "NO"} shares`);
       if (Math.abs(pYes - pm) < 1e-9 || M < 0.01) { // USD is in cents, not Manifold's whole-mana units
@@ -399,17 +432,10 @@
           `Fill price: up to ${pct(fillPrice)} (approx., from book depth)`,
           `Expected profit: ${usd(pWin * shares - M)}`
         );
-        // Annualized return on the money at risk, assuming payout at market close.
-        // Markets often resolve earlier than endDate, so this is a lower bound.
-        const daysLeft = (Date.parse(m.endDate) - Date.now()) / 86400000;
-        if (isFinite(daysLeft) && daysLeft > 0) {
-          const ret = (pWin * shares - M) / M;
-          const ann = Math.pow(1 + ret, 365.25 / daysLeft) - 1;
-          const annText = ann > 100 ? ">10,000%" : (100 * ann).toLocaleString("en-US", { maximumFractionDigits: 1 }) + "%";
-          lines.push(`Annualized return: ${annText} (${daysLeft < 1 ? "<1 day" : Math.round(daysLeft) + " days"} until close)`);
-        }
+        annual = [(pWin * shares) / M, (Date.parse(m.endDate) - Date.now()) / 86400000];
       }
       out.textContent = lines.join("\n");
+      if (annual) appendAnnualized(out, annual[0], annual[1], () => refresh(false));
     } catch (e) {
       out.textContent = "Error: " + e.message;
     }
