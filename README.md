@@ -24,3 +24,11 @@ Optionally, paste your Manifold API key (from your profile's account settings) t
 **Minimal site:** https://danielberd.github.io/kellybrated/polymarket-mini.html
 
 **Userscript:** https://raw.githubusercontent.com/DanielBerd/kellybrated/main/user-script/kellybrated-polymarket.user.js
+
+### Kalshi versions
+
+**Minimal site:** https://danielberd.github.io/kellybrated/kalshi-mini.html
+
+**Userscript:** https://raw.githubusercontent.com/DanielBerd/kellybrated/main/user-script/kellybrated-kalshi.user.js
+
+Kalshi's trading fee is included in the sizing. Your cash balance and any contracts you already hold need to be entered by hand, because Kalshi only exposes them to logged-in API keys.

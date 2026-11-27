@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kellybrated · Kalshi (mini)</title>
+<style>
+  body { font-family: sans-serif; max-width: 480px; margin: 24px auto; padding: 0 12px; line-height: 1.4; }
+  label { display: block; margin-top: 10px; }
+  input[type=text], input[type=number], select { width: 100%; box-sizing: border-box; padding: 5px; font: inherit; }
+  .row { display: flex; gap: 6px; } .row select { width: 6em; }
+  .hint { display: block; font-size: 0.82em; color: #666; margin-top: 2px; }
+  button { margin-top: 14px; padding: 6px 18px; font: inherit; }
+  #out { white-space: pre-line; margin-top: 16px; border-top: 1px solid #999; padding-top: 12px; }
+  .err { color: #b00020; }
+  footer { margin-top: 24px; font-size: 0.85em; color: #666; }
+  body.embedded { margin: 8px auto; font-size: 15px; }
+  body.embedded h3 { margin: 0 0 2px; font-size: 1.05em; }
+  body.embedded label { margin-top: 6px; }
+  body.embedded button { margin-top: 10px; padding: 4px 14px; }
+  body.embedded #out { margin-top: 10px; padding-top: 8px; }
+  body.embedded footer { display: none; }
+</style>
+</head>
+<body>
+<h3>Kellybrated · Kalshi (mini)</h3>
+
+<label>Market URL or ticker <input type="text" id="market" autocomplete="off" spellcheck="false" placeholder="https://kalshi.com/markets/… or KXFEDCHAIR-29"></label>
+<label id="option-label" hidden>Option <select id="option"></select></label>
+<label>Your probability estimate (%) <input type="number" id="prob" min="0" max="100" step="any"></label>
+<label><a href="https://www.lesswrong.com/posts/TNWnK9g2EeRnQA8Dg/never-go-full-kelly" target="_blank" rel="noopener">Kelly factor</a> (0–100%) — 50 = half Kelly <input type="number" id="deferral" value="50" min="0" max="100" step="any"></label>
+<label>Your available cash (USD)
+  <input type="number" id="balance" min="0" step="any">
+  <span class="hint">Kalshi's balance needs a logged-in API key, so enter it by hand. It's remembered.</span>
+</label>
+<label>Contracts you already hold in this market
+  <span class="row"><input type="number" id="held" min="0" step="1" placeholder="0"><select id="held-side"><option>YES</option><option>NO</option></select></span>
+  <span class="hint">Also needs a login on Kalshi's side, so it's manual too. Remembered per market.</span>
+</label>
+<button id="go">Calculate</button>
+
+<div id="out"></div>
+
+<footer><a href="mini.html">Manifold version</a> · <a href="polymarket-mini.html">Polymarket version</a> · <a href="https://github.com/DanielBerd/kellybrated">source</a></footer>
+
+<script>
+"use strict";
+const KALSHI = "https://api.elections.kalshi.com/trade-api/v2";
+const BALANCE_KEY = "kellybrated:kalshi:balance";
+const HELD_KEY = t => "kellybrated:kalshi:held:" + t;
+// Kalshi's taker fee per contract: 0.07 × price × (1 − price), rounded up to the
+// cent per order. Some series use a lower multiplier; 0.07 is the general rate.
+const FEE_RATE = 0.07;
+const $ = id => document.getElementById(id);
+const usd = x => "$" + x.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const pct = x => (100 * x).toFixed(1) + "%";
+
+async function j(url) {
+  const res = await fetch(url);
+  const body = await res.json().catch(() => null);
+  if (!res.ok) throw new Error((body && (body.message || (body.error && body.error.message) || body.error)) || res.status + " " + res.statusText);
+  return body;
+}
+async function tryJ(url) { try { return await j(url); } catch (e) { return null; } }
+
+// ---------- market fields ----------
+// Prices come as integer cents (yes_bid: 42) or, in newer responses, dollar
+// strings (yes_bid_dollars: "0.4200"); accept either and return dollars.
+function px(m, field) {
+  const d = m[field + "_dollars"];
+  if (d != null && d !== "") return parseFloat(d);
+  return m[field] == null ? NaN : m[field] / 100;
+}
+// The market's YES probability: bid/ask midpoint, else last trade.
+function yesProb(m) {
+  const bid = px(m, "yes_bid"), ask = px(m, "yes_ask");
+  if (bid > 0 && ask > 0 && ask >= bid) return (bid + ask) / 2;
+  const last = px(m, "last_price");
+  return last > 0 ? last : bid > 0 ? bid : ask;
+}
+const isOpen = m => !/^(closed|settled|finalized|determined|inactive)$/i.test(m.status || "");
+const optionName = m => m.yes_sub_title || m.subtitle || m.title || m.ticker;
+// Expected resolution if Kalshi gives one, else when trading closes.
+const closeDays = m => (Date.parse(m.expected_expiration_time || m.close_time) - Date.now()) / 86400000;
+
+// ---------- order book + fees ----------
+// Kalshi's book lists only BIDS for each side: in a binary market a bid for NO
+// at p is an offer to sell YES at 1 − p. So the contracts you can buy on one
+// side are the other side's bids, price-flipped.
+const feePer = p => FEE_RATE * p * (1 - p);
+const unitCost = p => p + feePer(p);
+function buyLevels(book, side) {
+  const other = side === "YES" ? "no" : "yes";
+  const dollars = book[other + "_dollars"];
+  const rows = dollars || book[other] || [];
+  const levels = rows
+    .map(([p, q]) => ({ price: 1 - (dollars ? parseFloat(p) : p / 100), size: parseFloat(q) }))
+    .filter(l => l.price > 0 && l.price < 1 && l.size > 0)
+    .sort((a, b) => a.price - b.price);
+  return { levels, notional: levels.reduce((s, l) => s + unitCost(l.price) * l.size, 0) };
+}
+// Spend `budget` dollars, fees included, buying up the ascending `levels`.
+function walkAsks(levels, budget) {
+  let remaining = budget, shares = 0, fees = 0, fillPrice = levels[0] ? levels[0].price : null;
+  for (const lvl of levels) {
+    if (remaining <= 0) break;
+    const n = Math.min(lvl.size, remaining / unitCost(lvl.price));
+    shares += n; fees += n * feePer(lvl.price); remaining -= n * unitCost(lvl.price);
+    fillPrice = lvl.price;
+  }
+  return { shares, fees, fillPrice };
+}
+
+// golden-section maximization of the (concave) objective
+function goldenMaximize(f, lo, hi, iters = 100) {
+  const phi = (Math.sqrt(5) - 1) / 2;
+  let a = lo, b = hi, c = b - phi * (b - a), d = a + phi * (b - a), fc = f(c), fd = f(d);
+  for (let i = 0; i < iters; i++) {
+    if (fc > fd) { b = d; d = c; fd = fc; c = b - phi * (b - a); fc = f(c); }
+    else         { a = c; c = d; fc = fd; d = a + phi * (b - a); fd = f(d); }
+  }
+  return { x: (a + b) / 2 };
+}
+
+// ---------- link -> market ----------
+// Kalshi links look like kalshi.com/markets/<series>/<slug>/<event-ticker>, and
+// tickers can be pasted bare. Every Kalshi market is binary; an event groups
+// mutually exclusive markets, one per option. Each path segment (most specific
+// first) is tried as a market ticker, then an event, then a series with
+// exactly one open event.
+function tickerCandidates(text) {
+  const path = text.trim().split(/[?#]/)[0].replace(/^https?:\/\/[^/]+/i, "");
+  return path.split("/").filter(p => p && !/^(markets|events)$/i.test(p)).reverse().map(p => p.toUpperCase());
+}
+async function eventOptions(eventTicker) {
+  const r = await tryJ(`${KALSHI}/events/${encodeURIComponent(eventTicker)}?with_nested_markets=true`);
+  if (!r) return null;
+  return ((r.event && r.event.markets) || r.markets || []).filter(isOpen);
+}
+// -> { market, options }: `options` lists every open market of the event
+async function resolveLink(text) {
+  for (const t of tickerCandidates(text)) {
+    const r = await tryJ(`${KALSHI}/markets/${encodeURIComponent(t)}`);
+    if (r && r.market) return { market: r.market, options: (await eventOptions(r.market.event_ticker)) || [] };
+    const options = await eventOptions(t);
+    if (options && options.length) return { market: options.length === 1 ? options[0] : null, options };
+    const s = await tryJ(`${KALSHI}/events?series_ticker=${encodeURIComponent(t)}&status=open&with_nested_markets=true`);
+    const evs = (s && s.events) || [];
+    if (evs.length === 1) {
+      const opts = (evs[0].markets || []).filter(isOpen);
+      if (opts.length) return { market: opts.length === 1 ? opts[0] : null, options: opts };
+    }
+  }
+  return { market: null, options: [] };
+}
+
+// option picker for multi-option events; picking one swaps in its ticker
+function showOptions(options, current) {
+  const pick = $("option");
+  $("option-label").hidden = options.length < 2;
+  if (options.length < 2) return;
+  pick.innerHTML = '<option value="" disabled>Pick an option…</option>';
+  for (const m of options) {
+    const o = document.createElement("option");
+    o.value = m.ticker;
+    const pm = yesProb(m);
+    o.textContent = optionName(m) + (isFinite(pm) ? ` — ${pct(pm)}` : "");
+    pick.appendChild(o);
+  }
+  pick.value = current ? current.ticker : "";
+  pick.onchange = () => {
+    daysOverride = null;
+    $("market").value = pick.value;
+    $("go").click();
+  };
+}
+
+// Markets often resolve well before their close date. The days figure in the
+// annualized line is click-to-edit: type when you expect resolution (blank
+// restores the close date). Only the annualized return uses it.
+let daysOverride = null;
+function appendAnnualized(out, payoutRatio, closeDays, recompute) {
+  const days = daysOverride != null ? daysOverride : closeDays;
+  if (!(days > 0)) return;
+  const ann = Math.pow(payoutRatio, 365.25 / days) - 1;
+  const annText = ann > 100 ? ">10,000%" : (100 * ann).toLocaleString("en-US", { maximumFractionDigits: 1 }) + "%";
+  const span = document.createElement("span");
+  span.textContent = days < 1 ? "<1 day" : Math.round(days) + " days";
+  span.title = "Click to set when you expect this to resolve (clear it to use the close date)";
+  span.style.cssText = "cursor:pointer;font-weight:bold;text-decoration:underline dotted;";
+  span.addEventListener("click", () => {
+    const inp = document.createElement("input");
+    inp.type = "number"; inp.min = "0"; inp.step = "any";
+    inp.style.cssText = "width:5em;font:inherit;padding:0 4px;";
+    inp.value = String(+days.toFixed(1));
+    span.replaceWith(inp);
+    inp.focus(); inp.select();
+    inp.addEventListener("keydown", (e) => { if (e.key === "Enter") inp.blur(); });
+    inp.addEventListener("blur", () => {
+      const v = parseFloat(inp.value);
+      daysOverride = v > 0 ? v : null;
+      recompute();
+    }, { once: true });
+  });
+  out.append(`\nAnnualized return: ${annText} (`, span,
+    daysOverride != null ? " to resolution, your estimate)" : " until close)");
+}
+
+let lastTicker = null;  // whose held-contracts figure is in the form
+$("go").onclick = async () => {
+  const out = $("out");
+  out.className = "";
+  out.textContent = "Loading…";
+  try {
+    const probPct = parseFloat($("prob").value);
+    const defPct = parseFloat($("deferral").value);
+    if (!(probPct >= 0 && probPct <= 100)) throw new Error("Probability estimate must be between 0 and 100.");
+    if (!(defPct >= 0 && defPct <= 100)) throw new Error("Kelly factor must be between 0 and 100.");
+    const pu = probPct / 100, f = defPct / 100;
+    const B = parseFloat($("balance").value);
+    if (!(B > 0)) throw new Error("Enter your available cash.");
+    try { localStorage.setItem(BALANCE_KEY, $("balance").value); } catch (e) {}
+
+    const { market: m, options } = await resolveLink($("market").value);
+    showOptions(options, m);
+    if (!m && options.length > 1) throw new Error(`This event has ${options.length} options — pick one above.`);
+    if (!m) throw new Error("No Kalshi market found for that link or ticker.");
+    if (!isOpen(m)) throw new Error("This market is no longer open.");
+
+    // held contracts: restore when the market changes, remember when edited
+    if (m.ticker !== lastTicker) {
+      let saved = null;
+      try { saved = JSON.parse(localStorage.getItem(HELD_KEY(m.ticker)) || "null"); } catch (e) {}
+      $("held").value = saved ? saved.n : "";
+      $("held-side").value = saved ? saved.side : "YES";
+      lastTicker = m.ticker;
+    }
+    const held = Math.max(parseFloat($("held").value) || 0, 0), heldSide = $("held-side").value;
+    try { localStorage.setItem(HELD_KEY(m.ticker), JSON.stringify({ n: held, side: heldSide })); } catch (e) {}
+    const eYes = heldSide === "YES" ? held : 0, eNo = heldSide === "NO" ? held : 0;
+
+    const pm = yesProb(m);
+    if (!(pm > 0 && pm < 1)) throw new Error("This market has no usable price yet.");
+    const pYes = f * pu + (1 - f) * pm;
+    const side = pYes > pm ? "YES" : "NO";
+    const r = await j(`${KALSHI}/markets/${encodeURIComponent(m.ticker)}/orderbook`);
+    const { levels, notional } = buyLevels((r && (r.orderbook || r.orderbook_fp)) || {}, side);
+    if (!levels.length) throw new Error(`Nobody is selling ${side} right now — can't size a bet.`);
+
+    const J = M => {
+      const { shares } = walkAsks(levels, M);
+      const wYes = B - M + eYes + (side === "YES" ? shares : 0);
+      const wNo  = B - M + eNo  + (side === "NO"  ? shares : 0);
+      return wYes > 0 && wNo > 0 ? pYes * Math.log(wYes) + (1 - pYes) * Math.log(wNo) : -Infinity;
+    };
+    const M = goldenMaximize(J, 0, Math.min(B, notional) * (1 - 1e-9)).x;
+
+    let annual = null;  // [payout/cost ratio, days to close] once there's a bet
+    const lines = [
+      `Bankroll: ${usd(B)}`,
+      `Market: ${pct(pm)} — ${m.title || m.ticker}` + (m.yes_sub_title && !(m.title || "").includes(m.yes_sub_title) ? ` (${m.yes_sub_title})` : ""),
+    ];
+    if (held) lines.push(`Your position: ${held} ${heldSide} contracts`);
+    lines.push(`Kelly-adjusted estimate: ${pct(pYes)} YES`, "");
+
+    if (Math.abs(pYes - pm) < 1e-9 || M < 0.01) {
+      lines.push("Recommended bet: $0 — your Kelly-adjusted estimate is too close to the market price, after fees.");
+    } else {
+      const { shares, fees, fillPrice } = walkAsks(levels, M);
+      const pWin = side === "YES" ? pYes : 1 - pYes;
+      lines.push(
+        `Recommended bet: ${usd(M)} on ${side} (fees included)`,
+        `≈ ${Math.floor(shares)} contracts at up to ${Math.round(fillPrice * 100)}¢, fees ≈ ${usd(fees)}`,
+        `Payout if ${side}: ${usd(shares)} (profit ${usd(shares - M)})`,
+        `Expected profit: ${usd(pWin * shares - M)}`
+      );
+      annual = [(pWin * shares) / M, closeDays(m)];
+    }
+    out.textContent = lines.join("\n");
+    if (annual) appendAnnualized(out, annual[0], annual[1], () => $("go").click());
+  } catch (e) {
+    out.className = "err";
+    out.textContent = "Error: " + e.message;
+  }
+};
+
+$("market").addEventListener("input", () => { daysOverride = null; });  // estimate belongs to one market
+
+try {
+  const q = new URLSearchParams(location.search);
+  $("balance").value = q.get("balance") || localStorage.getItem(BALANCE_KEY) || "";
+  if (q.get("market")) $("market").value = q.get("market");
+  if (q.get("prob")) $("prob").value = q.get("prob");
+  if (q.get("deferral")) $("deferral").value = q.get("deferral");
+} catch (e) {}
+if (window.self !== window.top) document.body.classList.add("embedded");
+</script>
+</body>
+</html>
